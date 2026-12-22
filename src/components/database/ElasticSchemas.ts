@@ -1,17 +1,38 @@
 import { ddoElasticMappings } from '@oceanprotocol/ddo-js'
 
+export type ElasticsearchField = {
+  type?: string
+  analyzer?: string
+  normalizer?: string
+  properties?: Record<string, ElasticsearchField>
+  fields?: Record<string, ElasticsearchField>
+  [options: string]: any
+}
+
 export type ElasticsearchSchema = {
   index: string
   body: {
-    mappings: {
-      properties: {
-        [field: string]: {
-          type: string
-          [options: string]: any
-        }
+    settings?: {
+      analysis?: {
+        analyzer?: Record<string, unknown>
+        normalizer?: Record<string, unknown>
       }
+      [options: string]: any
+    }
+    mappings: {
+      properties: Record<string, ElasticsearchField>
     }
   }
+}
+
+/** Analyzer and normalizer that store and search catalogue text without accents. */
+export const FOLDING_ANALYZER = 'folding'
+export const FOLDING_NORMALIZER = 'folding'
+
+const KEYWORD_SEARCH_FIELDS = new Set(['tags', 'categories'])
+
+export function schemaUsesFolding(schema: ElasticsearchSchema): boolean {
+  return Boolean(schema.body.settings?.analysis?.analyzer?.[FOLDING_ANALYZER])
 }
 
 export type ElasticsearchSchemas = {
@@ -59,6 +80,56 @@ function patchServicesForMarketplace(
   return patched
 }
 
+function applyFolding(field: ElasticsearchField, name?: string): void {
+  if (field.properties) {
+    for (const [childName, child] of Object.entries(field.properties)) {
+      applyFolding(child, childName)
+    }
+  }
+  if (field.fields) {
+    for (const [childName, child] of Object.entries(field.fields)) {
+      applyFolding(child, childName)
+    }
+  }
+  if (field.type === 'text') {
+    field.analyzer = FOLDING_ANALYZER
+  }
+  if (field.type === 'keyword' && name && KEYWORD_SEARCH_FIELDS.has(name)) {
+    field.normalizer = FOLDING_NORMALIZER
+  }
+}
+
+// The stock mapping lowercases text but keeps accents, so "tecnologicas" misses
+// "tecnológicas". Fold both the stored tokens and later queries. Existing indices
+// cannot gain this analyzer in place; ElasticsearchDdoDatabase rebuilds them.
+function patchCatalogueFolding(schemas: ElasticsearchSchema[]): ElasticsearchSchema[] {
+  const patched = structuredClone(schemas)
+  for (const schema of patched) {
+    schema.body.settings = {
+      ...schema.body.settings,
+      analysis: {
+        analyzer: {
+          [FOLDING_ANALYZER]: {
+            type: 'custom',
+            tokenizer: 'standard',
+            filter: ['lowercase', 'asciifolding']
+          }
+        },
+        normalizer: {
+          [FOLDING_NORMALIZER]: {
+            type: 'custom',
+            filter: ['lowercase', 'asciifolding']
+          }
+        }
+      }
+    }
+    for (const [name, field] of Object.entries(schema.body.mappings.properties)) {
+      applyFolding(field, name)
+    }
+  }
+  return patched
+}
+
 // "op_ddo_short" is a node-side index for deprecated DDOs (state !== 0).
 // Not part of the DDO spec, so it stays here rather than in @oceanprotocol/ddo-js.
 const ddoShortSchema: ElasticsearchSchema = {
@@ -88,7 +159,9 @@ const ddoShortSchema: ElasticsearchSchema = {
 
 export const elasticSchemas: ElasticsearchSchemas = {
   ddoSchemas: [
-    ...patchServicesForMarketplace(ddoElasticMappings as ElasticsearchSchema[]),
+    ...patchCatalogueFolding(
+      patchServicesForMarketplace(ddoElasticMappings as ElasticsearchSchema[])
+    ),
     ddoShortSchema
   ],
   nonceSchemas: {

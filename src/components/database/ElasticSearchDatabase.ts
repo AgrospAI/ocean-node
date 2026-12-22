@@ -13,7 +13,11 @@ import { EscrowEvent } from '../../@types/Escrow.js'
 import { buildElasticQuery } from './escrowSearch.js'
 import { createElasticsearchClientWithRetry } from './ElasticsearchConfigHelper.js'
 import { OceanNodeDBConfig } from '../../@types'
-import { ElasticsearchSchema } from './ElasticSchemas.js'
+import {
+  ElasticsearchSchema,
+  FOLDING_ANALYZER,
+  schemaUsesFolding
+} from './ElasticSchemas.js'
 import { DATABASE_LOGGER } from '../../utils/logging/common.js'
 import { LOG_LEVELS_STR } from '../../utils/logging/Logger.js'
 import { safeStringify } from '../../utils/logging/redact.js'
@@ -550,17 +554,77 @@ export class ElasticsearchDdoDatabase extends AbstractDdoDatabase {
   private async initializeIndexes() {
     for (const schema of this.getSchemas()) {
       try {
-        const exists = await this.client.indices.exists({ index: schema.index })
-        if (!exists) {
-          await this.client.indices.create({
-            index: schema.index,
-            body: schema.body as any
-          })
-        }
+        await this.ensureIndex(schema)
       } catch (e) {
         DATABASE_LOGGER.error(`Failed to create DDO index ${schema.index}: ${e.message}`)
       }
     }
+  }
+
+  private async ensureIndex(schema: ElasticsearchSchema): Promise<void> {
+    const exists = await this.client.indices.exists({ index: schema.index })
+    const tempIndex = `${schema.index}__folding`
+    const tempExists = await this.client.indices.exists({ index: tempIndex })
+
+    if (!exists) {
+      await this.client.indices.create({
+        index: schema.index,
+        body: schema.body as any
+      })
+      // A previous rebuild copied documents here, then stopped before swapping back.
+      if (tempExists) {
+        await this.copyIndex(tempIndex, schema.index)
+        await this.client.indices.delete({ index: tempIndex })
+      }
+      return
+    }
+
+    if (!schemaUsesFolding(schema) || (await this.indexHasFolding(schema.index))) {
+      if (tempExists) await this.client.indices.delete({ index: tempIndex })
+      return
+    }
+
+    // The live index is the source of truth until the copy into the new mapping succeeds.
+    if (tempExists) await this.client.indices.delete({ index: tempIndex })
+    DATABASE_LOGGER.warn(
+      `Rebuilding ${schema.index} so catalogue search treats accented and unaccented words as the same`
+    )
+    await this.client.indices.create({
+      index: tempIndex,
+      body: schema.body as any
+    })
+    await this.copyIndex(schema.index, tempIndex)
+    await this.client.indices.delete({ index: schema.index })
+    await this.client.indices.create({
+      index: schema.index,
+      body: schema.body as any
+    })
+    await this.copyIndex(tempIndex, schema.index)
+    await this.client.indices.delete({ index: tempIndex })
+    DATABASE_LOGGER.info(
+      `Rebuilt ${schema.index} with accent-insensitive catalogue search`
+    )
+  }
+
+  private async indexHasFolding(index: string): Promise<boolean> {
+    const response = await this.client.indices.getSettings({
+      index,
+      flat_settings: true
+    })
+    const settings = (response[index]?.settings ?? {}) as Record<string, any>
+    return Boolean(
+      settings[`index.analysis.analyzer.${FOLDING_ANALYZER}.type`] ??
+      settings.index?.analysis?.analyzer?.[FOLDING_ANALYZER]
+    )
+  }
+
+  private async copyIndex(from: string, to: string): Promise<void> {
+    await this.client.reindex({
+      wait_for_completion: true,
+      refresh: true,
+      source: { index: from },
+      dest: { index: to }
+    })
   }
 
   getSchemas(): ElasticsearchSchema[] {
